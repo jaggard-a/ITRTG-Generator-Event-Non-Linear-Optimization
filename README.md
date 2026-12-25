@@ -116,6 +116,12 @@ and should only be used when the target's item names intentionally differ.
 `Summer_2026.cpp` carries five changes on top of upstream. Each one is independent,
 so any of them can be reverted without affecting the others.
 
+`Christmas_2026.cpp` is the same code with the Christmas item set (Glove, Sock, Hat,
+Mantle, Flower, Sphere, Free Exp, Dress, Pet Stones, Research Points, Present, Growth),
+the weights used for that event, and the same five changes. The OCR companion script
+reads the item names from the target `.cpp`, so it validates a Christmas screenshot
+against `Christmas_2026.cpp` correctly.
+
 ### 1. Busy-time jump is clamped to the remaining event time (bug fix)
 
 `performUpgrade()` computed the purchase time, then added the rest of the current
