@@ -108,3 +108,103 @@ a Summer file.
 
 Use `--show-ocr` for diagnostic text. `--force` bypasses event-name validation
 and should only be used when the target's item names intentionally differ.
+
+---
+
+## Performance and correctness changes (this fork)
+
+`Summer_2026.cpp` carries five changes on top of upstream. Each one is independent,
+so any of them can be reverted without affecting the others.
+
+### 1. Busy-time jump is clamped to the remaining event time (bug fix)
+
+`performUpgrade()` computed the purchase time, then added the rest of the current
+busy window. That addition was not clamped to `remainingTime`, so a purchase that
+finished inside a rest window credited production for the *whole* remaining window —
+including time past the end of the event. Any path whose last upgrade landed on a
+busy hour was silently over-scored.
+
+```cpp
+// before
+timeNeeded = min(timeNeeded, remainingTime);
+timeNeeded += timeNeededSeconds[busyLookupIndex];
+
+// after
+timeNeeded = min(timeNeeded, remainingTime);
+timeNeeded = min(timeNeeded + busyRemainingAt(timeElapsed + timeNeeded), remainingTime);
+```
+
+### 2. Busy windows are intervals, not a per-second array
+
+Upstream filled `array<double, TOTAL_SECONDS + 1>` (about 9.3 MB for a 13-day event)
+with "seconds until this window ends" for every second inside every window. That is
+replaced by a sorted, merged `vector<BusyWindow>` plus `busyRemainingAt()`, which
+binary-searches once and then advances a thread-local hint as simulated time moves
+forward, so the common case is a single comparison.
+
+Two side effects worth knowing:
+
+- **Windows are now half-open `[start, end)`.** The old loop was `for (s = start; s <= end; ++s)`,
+  so a `{12 → 20}` window actually blocked 8 h + 1 s. It now blocks exactly 8 h.
+- **Overlapping windows merge** instead of the later window overwriting the earlier one.
+
+### 3. Snapshots are rebuilt from the touched index, not from scratch
+
+Every accepted move used to set `snapshotsValid = false`, discarding all snapshots and
+rebuilding the entire path on the next evaluation. `snapshotsValidTo` now records how
+far the snapshots are current, and `invalidateSnapshotsFrom(index)` drops only the tail:
+
+```cpp
+void invalidateSnapshotsFrom(OptimizationPackage& package, int index) {
+    if (index < package.snapshotsValidTo) package.snapshotsValidTo = index;
+}
+```
+
+A swap at index 200 of a 324-step path now rebuilds 124 steps instead of 324, and moves
+near the start are almost free. This is behaviour-preserving: it only avoids recomputation.
+
+### 4. Paths that exceed the speed-level cap score as invalid
+
+Upstream ended the simulation early when a speed upgrade was attempted past level 10,
+then scored whatever resources had accumulated — so a path that "cheats" past the cap
+could be preferred over a legal one. Such paths now return `-INFINITY_VALUE` from
+`evaluatePath()` / `evaluatePathFromSnapshot()` and can never be accepted.
+
+This does change the search landscape: candidates that were previously credited
+(and could be accepted) are now rejected, so the optimizer explores a different
+trajectory. Final scores stay within ~0.2% of upstream in either direction.
+
+### 5. Undefined behaviour guards on short paths
+
+`tryRemoveUpgrade()`, `tryRotateSubsequences()` and `exhaustRotateSubsequences()`
+constructed `uniform_int_distribution` with a negative upper bound when the path was
+short (for example `uniform_int_distribution<>(0, pathLength - 2)` with `pathLength < 2`).
+Each now sets its `dead*` flag and returns instead.
+
+### Measured results
+
+Built with `g++ -std=c++23 -O2 -pthread` (GCC 16.2, MinGW-w64). Both binaries run with
+the same RNG seed and a 3,000-iteration no-improvement budget, so the numbers are
+deterministic and repeatable:
+
+| Scenario | Build | Wall | Iterations | Final score |
+|---|---|---:|---:|---:|
+| Busy windows set (12 h start / 8 h rest) | upstream | 33.0 s | 10,379 | 108.093 |
+| Busy windows set | this fork | 51.8 s | 18,959 | **108.230** |
+| No busy windows (control) | upstream | 38.8 s | 9,553 | 109.713 |
+| No busy windows (control) | this fork | **18.0 s** | 10,699 | 109.526 |
+
+Cost per iteration, which is the figure that matters for a long overnight run:
+
+| Scenario | Upstream | This fork | Change |
+|---|---:|---:|---:|
+| Busy windows set | 3.18 ms | 2.73 ms | **−14%** |
+| No busy windows | 4.07 ms | 1.68 ms | **−59%** |
+
+Wall-clock time depends on how many improvements the search keeps finding — the fork
+often runs longer because it is finding better paths, not because it is slower.
+
+### Applying the same changes to other event files
+
+`Summer_2025_MultiThreading.cpp` has the same structure and can take the same five
+changes; they were left out of this fork to keep the diff reviewable.

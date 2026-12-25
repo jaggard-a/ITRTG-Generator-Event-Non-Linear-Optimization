@@ -84,7 +84,33 @@ constexpr int PARALLEL_SWAP_MAX_THREADS = 8;
 #endif
 constexpr int TOTAL_SECONDS = ((EVENT_DURATION_DAYS)*24*3600+(EVENT_DURATION_HOURS)*3600+(EVENT_DURATION_MINUTES)*60+EVENT_DURATION_SECONDS);
 map<int, string> upgradeNames;
-array<double, TOTAL_SECONDS + 1> timeNeededSeconds{};
+
+struct BusyWindow { double start; double end; };
+static vector<BusyWindow> busyWindows;
+
+// Seconds of a busy window still to run at time t (0 when t is outside every window).
+// Time advances monotonically inside a simulation, so a thread-local hint makes this
+// an O(1) check in the common case instead of a binary search on every step.
+double busyRemainingAt(double t) {
+    if (busyWindows.empty() || t >= TOTAL_SECONDS) return 0.0;
+
+    static thread_local size_t hint = 0;
+    if (hint >= busyWindows.size() || t < busyWindows[hint].start) {
+        size_t lo = 0, hi = busyWindows.size();
+        while (lo < hi) {                          // first window whose start is > t
+            size_t mid = (lo + hi) / 2;
+            if (busyWindows[mid].start <= t) lo = mid + 1;
+            else hi = mid;
+        }
+        hint = (lo == 0) ? 0 : lo - 1;
+    } else {
+        while (hint + 1 < busyWindows.size() && busyWindows[hint + 1].start <= t) ++hint;
+    }
+
+    if (t < busyWindows[hint].start) return 0.0;
+    if (t < busyWindows[hint].end) return busyWindows[hint].end - t;
+    return 0.0;
+}
 
 // Rate Cache: [ResourceID][Level][SpeedLevel]
 // Cost Cache: [UpgradeID][Current Level]
@@ -174,7 +200,7 @@ struct OptimizationPackage {
     double score;
     mt19937 randomEngine;
     vector<SimSnapshot> snapshots;
-    bool snapshotsValid = false;
+    int snapshotsValidTo = 0;          // snapshots[0..snapshotsValidTo] match path
     bool deadInsert = false;
     bool deadRemove = false;
     bool deadReplace = false;
@@ -296,16 +322,29 @@ void preprocessCosts() {
 }
 
 void preprocessBusyTimes(const vector<double>& startHours, const vector<double>& endHours) {
-    for (size_t i = 0; i < startHours.size(); ++i) {
-        int startSec = static_cast<int>(startHours[i] * 3600.0);
-        int endSec = static_cast<int>(endHours[i] * 3600.0);
-        startSec = min(startSec, TOTAL_SECONDS - 1);
-        endSec = min(endSec, TOTAL_SECONDS - 1);
+    busyWindows.clear();
+    const size_t n = min(startHours.size(), endHours.size());
+    for (size_t i = 0; i < n; ++i) {
+        double startSec = startHours[i] * 3600.0;
+        double endSec = endHours[i] * 3600.0;
+        if (endSec <= startSec) continue;                    // empty window
+        startSec = max(0.0, startSec);
+        endSec = min(endSec, static_cast<double>(TOTAL_SECONDS));
+        if (startSec >= endSec) continue;                    // entirely after the event
+        busyWindows.push_back(BusyWindow{startSec, endSec});
+    }
+    sort(busyWindows.begin(), busyWindows.end(),
+         [](const BusyWindow& a, const BusyWindow& b) { return a.start < b.start; });
 
-        for (int s = startSec; s <= endSec; ++s) {
-            timeNeededSeconds[s] = endSec - s;
+    size_t write = 0;                                        // merge overlapping windows
+    for (size_t read = 0; read < busyWindows.size(); ++read) {
+        if (write > 0 && busyWindows[read].start <= busyWindows[write - 1].end) {
+            busyWindows[write - 1].end = max(busyWindows[write - 1].end, busyWindows[read].end);
+        } else {
+            busyWindows[write++] = busyWindows[read];
         }
     }
+    busyWindows.resize(write);
 }
 vector <int> generateRandomPath(int length = TOTAL_SECONDS/3600) {
     vector<int> randomPath = {};
@@ -350,21 +389,14 @@ double performUpgrade(array<int, NUM_UPGRADES + 1>& levels,
     }
 
     timeNeeded = min(timeNeeded, remainingTime);
-    int busyLookupIndex = static_cast<int>(timeElapsed + timeNeeded);
-    timeNeeded += timeNeededSeconds[busyLookupIndex];
+    // If the purchase would land inside a busy window, wait for the window to end.
+    // Clamped to remainingTime: without it the sim credits production past the
+    // event end and inflates the score of any path that ends on a busy hour.
+    timeNeeded = min(timeNeeded + busyRemainingAt(timeElapsed + timeNeeded), remainingTime);
 
-    resources[0] += currentRates[0] * timeNeeded;
-    resources[1] += currentRates[1] * timeNeeded;
-    resources[2] += currentRates[2] * timeNeeded;
-    resources[3] += currentRates[3] * timeNeeded;
-    resources[4] += currentRates[4] * timeNeeded;
-    resources[5] += currentRates[5] * timeNeeded;
-    resources[6] += currentRates[6] * timeNeeded;
-    resources[7] += currentRates[7] * timeNeeded;
-    resources[8] += currentRates[8] * timeNeeded;
-    resources[9] += currentRates[9] * timeNeeded;
-    resources[10] += currentRates[10] * timeNeeded;
-    resources[11] += currentRates[11] * timeNeeded;
+    for (int i = 0; i < NUM_RESOURCES; ++i) {
+        resources[i] += currentRates[i] * timeNeeded;
+    }
 
     if (timeNeeded < remainingTime) {
         for (int i = 0; i < costList.count; ++i) {
@@ -455,19 +487,51 @@ void buildSnapshots(const vector<int>& path, const SearchContext& context, vecto
         snapshots.push_back(snapshot);
     }
 }
+// Rebuild snapshots from `from` onward only: snapshots[0..from] stay valid, so a
+// move that touches index k costs a rebuild of n-k steps instead of n.
+void rebuildSnapshotsFrom(OptimizationPackage& package, const SearchContext& context, int from) {
+    vector<SimSnapshot>& snaps = package.snapshots;
+    if (snaps.empty()) {
+        snaps.push_back(makeInitialSnapshot(context));
+        from = 0;
+    }
+    if (from < 0) from = 0;
+    if (from >= static_cast<int>(snaps.size())) return;
+
+    snaps.resize(from + 1);
+    SimSnapshot snapshot = snaps[from];
+    const vector<int>& path = package.path;
+    for (int pathIndex = from; pathIndex < static_cast<int>(path.size()); ++pathIndex) {
+        if (snapshot.remainingTime >= 1e-3) {
+            int upgradeType = path[pathIndex];
+            if (upgradeType >= NUM_RESOURCES && snapshot.levels[upgradeType] >= 10) {
+                snapshot.remainingTime = 0;
+            } else {
+                double timeTaken = performUpgrade(snapshot.levels, snapshot.resources, snapshot.rates, upgradeType, snapshot.remainingTime);
+                snapshot.remainingTime -= timeTaken;
+            }
+        }
+        snaps.push_back(snapshot);
+    }
+    package.snapshotsValidTo = static_cast<int>(snaps.size()) - 1;
+}
+
 void ensureSnapshots(OptimizationPackage& package, const SearchContext& context) {
-    if (!package.snapshotsValid) {
-        buildSnapshots(package.path, context, package.snapshots);
-        package.snapshotsValid = true;
+    if (package.snapshotsValidTo < static_cast<int>(package.path.size())) {
+        rebuildSnapshotsFrom(package, context, package.snapshotsValidTo);
     }
 }
-void invalidateSnapshots(OptimizationPackage& package) {
-    package.snapshotsValid = false;
+
+// A move that changed index `index` leaves every snapshot after it stale.
+void invalidateSnapshotsFrom(OptimizationPackage& package, int index) {
+    if (index < 0) index = 0;
+    if (index < package.snapshotsValidTo) package.snapshotsValidTo = index;
 }
 double evaluatePathFromSnapshot(const vector<int>& path, const vector<SimSnapshot>& snapshots, int startIndex) {
     startIndex = max(0, min(startIndex, static_cast<int>(snapshots.size()) - 1));
     SimSnapshot snapshot = snapshots[startIndex];
-    simulateUpgradePathFrom(path, snapshot, startIndex);
+    double remaining = simulateUpgradePathFrom(path, snapshot, startIndex);
+    if (remaining >= INFINITY_VALUE) return -INFINITY_VALUE;   // over a speed cap
     return calculateScore(snapshot.resources);
 }
 double evaluatePath(const vector<int>& path, const SearchContext& context) {
@@ -475,7 +539,7 @@ double evaluatePath(const vector<int>& path, const SearchContext& context) {
     array<int, NUM_UPGRADES + 1> testLevels;
     testResources = context.resources;
     testLevels = context.levels;
-    simulateUpgradePath(path, testLevels, testResources);
+    if (simulateUpgradePath(path, testLevels, testResources) >= INFINITY_VALUE) return -INFINITY_VALUE;
     return calculateScore(testResources);
 }
 double calculateFinalPath(vector<int>& path, const array<int, NUM_UPGRADES + 1>& startingLevels = currentLevels){
@@ -588,7 +652,7 @@ bool trySwapUpgradesParallel(OptimizationPackage& package, SearchContext& contex
     swap(package.path[bestResult.indexA], package.path[bestResult.indexB]);
     package.score = bestResult.score;
     context.logger.logImprovement("Swap", package.path, package.score);
-    invalidateSnapshots(package);
+    invalidateSnapshotsFrom(package, min(bestResult.indexA, bestResult.indexB));
     return true;
 }
 #endif
@@ -618,7 +682,7 @@ bool tryInsertUpgrade(OptimizationPackage& package, SearchContext& context) {
             if (testScore > package.score) {
                 package.score = testScore;
                 context.logger.logImprovement("Insert", package.path, package.score);
-                invalidateSnapshots(package);
+                invalidateSnapshotsFrom(package, modulatedInsertPosition);
                 return true;
             }
         }
@@ -630,6 +694,7 @@ bool tryInsertUpgrade(OptimizationPackage& package, SearchContext& context) {
 bool tryRemoveUpgrade(OptimizationPackage& package, SearchContext& context) {
 
     int pathLength = package.path.size() - 1;
+    if (pathLength < 2) { package.deadRemove = true; return false; }
 
     uniform_int_distribution<> swapDist(0, pathLength - 2);
     int startPos = swapDist(package.randomEngine);
@@ -646,7 +711,7 @@ bool tryRemoveUpgrade(OptimizationPackage& package, SearchContext& context) {
         if (testScore >= package.score) {
             package.score = testScore;
             context.logger.logImprovement("Remove", package.path, package.score);
-            invalidateSnapshots(package);
+            invalidateSnapshotsFrom(package, removePos);
             return true;
         }
         package.path.insert(package.path.begin() + removePos, removedUpgrade);
@@ -685,7 +750,7 @@ bool tryReplaceUpgrade(OptimizationPackage& package, SearchContext& context) {
             if (testScore > package.score) {
                 package.score = testScore;
                 context.logger.logImprovement("Replace", package.path, package.score);
-                invalidateSnapshots(package);
+                invalidateSnapshotsFrom(package, targetIndex);
                 return true;
             }
         }
@@ -733,7 +798,7 @@ bool trySwapUpgrades(OptimizationPackage& package, SearchContext& context) {
             if (testScore > package.score) {
                 package.score = testScore;
                 context.logger.logImprovement("Swap", package.path, package.score);
-                invalidateSnapshots(package);
+                invalidateSnapshotsFrom(package, min(i, j));
                 return true;
             }
             swap(package.path[i], package.path[j]);
@@ -750,6 +815,7 @@ bool tryRotateSubsequences(OptimizationPackage& package, SearchContext& context)
 
     // Pick a Random Subsequence Rage [rangeStart, rangeEnd]
     // We need at least 3 items to perform meaningful rotation (2 items is just a swap)
+    if (maxIndex < 2) { package.deadRotate = true; return false; }
     uniform_int_distribution<> startDist(0, maxIndex - 2);
     int rangeStart = startDist(package.randomEngine);
 
@@ -776,7 +842,7 @@ bool tryRotateSubsequences(OptimizationPackage& package, SearchContext& context)
         if (testScore > package.score) {
             package.score = testScore;
             context.logger.logImprovement("Rotation", package.path, package.score);
-            invalidateSnapshots(package);
+            invalidateSnapshotsFrom(package, rangeStart);
             return true;
         }
         //To undo Left(X), we Rotate Right(X)
@@ -792,6 +858,7 @@ bool exhaustRotateSubsequences(OptimizationPackage& package, SearchContext& cont
     int maxIndex = pathLength - 1;
     double testScore;
 
+    if (maxIndex < 2) { package.deadRotate = true; return false; }
     uniform_int_distribution<> startOffsetDist(0, maxIndex - 2);
     int startOffset = startOffsetDist(package.randomEngine);
     ensureSnapshots(package, context);
@@ -826,7 +893,7 @@ bool exhaustRotateSubsequences(OptimizationPackage& package, SearchContext& cont
                 if (testScore > package.score) {
                     package.score = testScore;
                     context.logger.logImprovement("Rotation", package.path, package.score);
-                    invalidateSnapshots(package);
+                    invalidateSnapshotsFrom(package, rangeStart);
                     return true;
                 }
                 //To undo Left(X), we Rotate Right(X)
